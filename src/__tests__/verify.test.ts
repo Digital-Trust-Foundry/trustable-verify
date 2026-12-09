@@ -7,7 +7,14 @@ import { verifyKel } from "../kel.js";
 import { parseCesrStream } from "../cesr.js";
 import { satisfiedRound } from "../approvals.js";
 import { boundPolicy, sadFromCesr } from "../acdc.js";
-import { base64Int, decodeIndexedSignature } from "../qb64.js";
+import {
+  base64Int,
+  bytesToBase64Url,
+  decodeIndexedSignature,
+  keyDigest,
+} from "../qb64.js";
+import { recomputeEventSaid } from "../said.js";
+import { ed25519 } from "@noble/curves/ed25519";
 
 /** A framed ACDC carrying one signature policy, for reading the policy back. */
 function policyCesr(threshold: number): string {
@@ -881,5 +888,183 @@ describe("big-index signatures", () => {
     const result = verifyPackage(rewritten);
     expect(result.trustReport.steps.kelDiscovery.status).not.toBe("failed");
     expect(result.authenticity.established).toBe(true);
+  });
+});
+
+/**
+ * A rotation appended to a real log, to a fresh key nobody committed to and
+ * signed by that key: a well-formed event with a correct size, SAID, prior
+ * digest and signature, in whichever framing the log already uses.
+ */
+function appendUncommittedRotation(kel: string): string {
+  const events = parseCesrStream(kel);
+  const inception = events[0]!.sad;
+  const last = events[events.length - 1]!.sad;
+  const secret = ed25519.utils.randomPrivateKey();
+  const key = `D${bytesToBase64Url(Uint8Array.of(0, ...ed25519.getPublicKey(secret))).slice(1)}`;
+
+  const version = inception["v"] as string;
+  const spell = (size: number) =>
+    version.endsWith("_")
+      ? `${version.slice(0, -7)}${size.toString(16).padStart(6, "0")}_`
+      : `${version.slice(0, -5)}${bytesToBase64Url(
+          Uint8Array.of((size >> 16) & 255, (size >> 8) & 255, size & 255),
+        )}.`;
+  const dummy = "#".repeat(44);
+  const body = (size: number) =>
+    JSON.stringify({
+      v: spell(size),
+      t: "rot",
+      d: dummy,
+      i: inception["i"],
+      s: (parseInt(last["s"] as string, 16) + 1).toString(16),
+      p: last["d"],
+      kt: "1",
+      k: [key],
+      nt: "0",
+      n: [],
+      bt: "0",
+      br: [],
+      ba: [],
+      a: [],
+    });
+  const dummied = body(Buffer.byteLength(body(0), "utf8"));
+  const raw = dummied.replace(dummy, recomputeEventSaid(dummied) as string);
+
+  const signature = new Uint8Array(66);
+  signature.set(ed25519.sign(new TextEncoder().encode(raw), secret), 2);
+  return `${kel}${raw}-AABAA${bytesToBase64Url(signature).slice(2)}`;
+}
+
+describe("rotations are authorised by the keys committed before them", () => {
+  /**
+   * KERI pre-rotation. Every establishment event commits to the digests of the
+   * keys that may sign the next rotation, and that rotation counts only when
+   * enough of its signers reveal one of those digests to meet the committed
+   * next threshold. The fixtures are minted and replayed by keripy, whose
+   * verdict travels with each one: the walk has to agree with it, case by case.
+   */
+  const cases = JSON.parse(
+    readFileSync(
+      fileURLToPath(new URL("../../fixtures/rotations.json", import.meta.url)),
+      "utf8",
+    ),
+  ) as Record<
+    string,
+    { expect: "valid" | "invalid"; keripy: string; aid: string; kel: string }
+  >;
+
+  it.each(Object.entries(cases))("%s: the same verdict as keripy", (_, c) => {
+    const result = verifyKel(c.kel, c.aid);
+    const valid = "kel" in result;
+
+    expect(valid).toBe(c.expect === "valid");
+    expect(valid).toBe(c.keripy === "accepted");
+  });
+
+  it("names the event keripy refuses, in every refused case", () => {
+    const refused = Object.entries(cases).filter(
+      ([, c]) => c.expect === "invalid",
+    );
+    expect(refused.length).toBeGreaterThanOrEqual(7);
+    for (const [name, c] of refused) {
+      const result = verifyKel(c.kel, c.aid);
+      if (!("failure" in result)) throw new Error(`${name} verified`);
+      const at = Number(/rejected at event (\d+)/.exec(c.keripy)?.[1]);
+      expect(result.failure.atSequence, name).toBe(at);
+      expect(result.failure.reason, name).toContain(`Event ${at} `);
+    }
+  });
+
+  it("lets a key nobody committed to join, when a committed key signs for it", () => {
+    // Pairing: the owner's committed key admits the joiner's current key, and
+    // the joiner later rotates from the second commitment slot. A rule that
+    // asked every new key to match a commitment would refuse both.
+    const { aid, kel } = cases["paired"]!;
+    const rotations = parseCesrStream(kel).filter((e) => e.sad["t"] === "rot");
+
+    expect((rotations[0]!.sad["k"] as string[]).length).toBe(2);
+    expect(rotations.map((e) => e.signatures[0]!.ondex)).toEqual([0, 1]);
+    expect("kel" in verifyKel(kel, aid)).toBe(true);
+  });
+
+  it("follows a recovery from slot 1 and back to slot 0", () => {
+    const rotations = parseCesrStream(cases["recovery"]!.kel).filter(
+      (e) => e.sad["t"] === "rot",
+    );
+    expect(rotations.map((e) => e.signatures[0]!.ondex)).toEqual([1, 0]);
+  });
+
+  it("reads all three next-key digest codes", () => {
+    const codes = new Set(
+      ["one-device", "paired", "recovery"].map(
+        (name) =>
+          (parseCesrStream(cases[name]!.kel)[0]!.sad["n"] as string[])[0]![0],
+      ),
+    );
+    expect([...codes].sort()).toEqual(["E", "H", "I"]);
+    // A code this verifier does not carry cannot be shown to match: fails closed.
+    expect(keyDigest("D".padEnd(44, "A"), "F".padEnd(44, "A"))).toBeNull();
+  });
+
+  it("refuses a rotation appended to a real log", () => {
+    const log = JSON.parse(
+      readFileSync(
+        fileURLToPath(
+          new URL("../../fixtures/keri-2.0-kel.json", import.meta.url),
+        ),
+        "utf8",
+      ),
+    ) as { issuer_aid: string; kel: string };
+    const result = verifyKel(appendUncommittedRotation(log.kel), log.issuer_aid);
+
+    expect("failure" in result ? result.failure.reason : null).toContain(
+      "Event 4 is a rotation not authorised by the next keys the previous establishment event committed to",
+    );
+  });
+
+  it("does not verify a package whose issuer log carries such a rotation", () => {
+    const pkg = clone(fixture("issued"));
+    pkg.kel = appendUncommittedRotation(pkg.kel as string);
+    const result = verifyPackage(pkg);
+
+    expect(result.isValid).toBe(false);
+    expect(result.trustReport.steps.kelDiscovery.status).toBe("failed");
+    expect(result.trustReport.steps.kelDiscovery.details).toContain(
+      "is a rotation not authorised by the next keys the previous establishment event committed to",
+    );
+  });
+
+  it("does not count an approval whose signer log carries such a rotation", () => {
+    const pkg = clone(fixture("approved"));
+    const approval = pkg.approvals![0]!;
+    approval.kel = appendUncommittedRotation(approval.kel as string);
+    const result = verifyPackage(pkg);
+    const details = result.trustReport.steps.approvalCompletion?.details ?? "";
+
+    expect(result.trustReport.steps.approvalCompletion?.status).toBe("failed");
+    expect(details).toContain("does not verify");
+    expect(details).toContain(
+      "is a rotation not authorised by the next keys the previous establishment event committed to",
+    );
+    expect(result.isValid).toBe(false);
+  });
+});
+
+describe("which commitment a signature reveals", () => {
+  const kel = fixture("issued").kel as string;
+  const short = kel.slice(kel.indexOf("-AAB") + 4, kel.indexOf("-AAB") + 4 + 88);
+  const body = short.slice(2);
+
+  it("reads it off the code", () => {
+    // `A`: the same slot as its index. `B`: current only, none.
+    expect(decodeIndexedSignature(`AC${body}`).ondex).toBe(2);
+    expect(decodeIndexedSignature(`BC${body}`).ondex).toBeUndefined();
+    // `2A`: its own second index. `2B`: current only, none.
+    expect(decodeIndexedSignature(`2AACAB${body}`)).toMatchObject({
+      index: 2,
+      ondex: 1,
+    });
+    expect(decodeIndexedSignature(`2BACAA${body}`).ondex).toBeUndefined();
   });
 });

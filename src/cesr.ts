@@ -1,4 +1,8 @@
-import { decodeIndexedSignature, indexedSignatureLength } from "./qb64.js";
+import {
+  decodeIndexedSignature,
+  indexedSignatureLength,
+  type IndexedSignature,
+} from "./qb64.js";
 
 /**
  * Reads a CESR stream far enough to verify it: each event's exact bytes, and
@@ -21,8 +25,11 @@ export interface ParsedEvent {
   raw: string;
   /** Parsed for field access. The raw string stays authoritative. */
   sad: Record<string, unknown>;
-  /** Controller signatures, by their index into the signing key list. */
-  signatures: { index: number; signature: Uint8Array }[];
+  /**
+   * Controller signatures, by their index into the signing key list and, for
+   * a rotation, the prior next-key slot each one reveals.
+   */
+  signatures: IndexedSignature[];
 }
 
 /**
@@ -88,10 +95,8 @@ function readCount(text: string, at: number): number {
  * Only `-A` (controller indexed signatures) is read. An outer `-V` group is
  * stepped into rather than skipped, because that is where KERIA puts them.
  */
-function readControllerSignatures(
-  attachment: string,
-): { index: number; signature: Uint8Array }[] {
-  const found: { index: number; signature: Uint8Array }[] = [];
+function readControllerSignatures(attachment: string): IndexedSignature[] {
+  const found: IndexedSignature[] = [];
   let cursor = 0;
 
   while (cursor + 4 <= attachment.length && attachment[cursor] === "-") {

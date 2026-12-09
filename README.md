@@ -50,6 +50,29 @@ credential to its issuer is a chain:
 4. that key event is signed by the keys that were in force when it was written,
    established by walking the log from its inception through every rotation.
 
+**Key state.** Walking the log is only worth something if each change of keys
+was authorised, so two rules from KERI are enforced on the way:
+
+- **The inception derives the identifier.** A self-addressing identifier must be
+  the SAID of the log's first event, and a basic one must be its single key. A
+  log that opens with anything else, or that holds a second inception later, is
+  refused.
+- **Every rotation is authorised by keys committed before it (pre-rotation).**
+  Each establishment event commits to the digests of the next keys and a next
+  threshold `nt`. A rotation counts only when enough of its signers reveal one
+  of those digests to meet that threshold, and its own signing threshold `kt`
+  is met as well. The digest is taken over the key's qb64 text, in the
+  algorithm the commitment's code names: BLAKE3-256 (`E`), SHA3-256 (`H`) or
+  SHA2-256 (`I`); any other code fails closed. Keys nobody committed to may
+  still join the new set — a newly paired device does — so long as committed
+  keys sign for them, exactly as KERI permits.
+- **An identifier that commits to no next keys has ended.** An inception or a
+  rotation with an empty `n` makes the identifier non-transferable or abandons
+  it, and any event after it is refused.
+
+A log that breaks either rule is reported as not verified, with a reason that
+names the event.
+
 Registry events carry no signatures of their own. Break step 3 and anyone could
 mint an issuance for a credential they do not control — which is exactly what
 `fixtures/unanchored-issuance.json` is, and the suite proves it is rejected.
@@ -76,6 +99,14 @@ count is not reached, the report says which requirement went unmet and why each
 uncounted approval was not counted. Unproven is a refusal, not a pass.
 
 ## What it does not check
+
+**Forks.** A second history signed by keys that really were committed is
+indistinguishable from the first inside one file. Duplicity is found by
+comparing copies at witnesses and watchers, which an offline check does not
+have.
+
+**Delegation.** A delegated identifier (`dip`, `drt`) is walked like any other,
+but its delegator's approving seal is not looked for.
 
 **Witness receipts.** They travel in the key event log and are parsed past. A
 witness threshold is a different trust question, and no relying party is
@@ -122,6 +153,13 @@ offline answer, not a penalty.
 `fixtures/` holds real packages minted with keripy against a throwaway
 identifier. They are checked in on purpose: a verifier whose tests build their
 own inputs proves only that it agrees with itself.
+
+`fixtures/rotations.json` (from `mint-rotations.py`) holds key event logs with
+rotations: one device, a signature listed after a current-only copy of it, a
+paired device, a recovery, a two-of-two commitment, and nine that must be
+refused. Each one was also replayed through keripy's own
+`Kevery`, and its verdict is stored beside it; the suite requires the same
+answer.
 
 ## Compatibility
 
