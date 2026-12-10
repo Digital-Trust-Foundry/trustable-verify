@@ -1190,13 +1190,22 @@ describe("a key counts once, however often it is listed or signs", () => {
 });
 
 describe("a key counts once in either of its codes", () => {
-  it("refuses one key listed as D and as B to meet a threshold of two", () => {
+  it.each([
+    ["as D and as B", false],
+    ["in two pad-bit spellings", true],
+  ])("refuses one key listed %s to meet a threshold of two", (_, ALIAS) => {
     const secret = ed25519.utils.randomPrivateKey();
     const raw = bytesToBase64Url(
       Uint8Array.of(0, ...ed25519.getPublicKey(secret)),
     ).slice(1);
     const asD = `D${raw}`;
-    const asB = `B${raw}`;
+    // The other spelling: the B code, or (with ALIAS set) the same D key with
+    // one of the pad bits in its second character flipped.
+    const B64x =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const asB = ALIAS
+      ? `D${B64x[B64x.indexOf(raw[0]!) ^ 0x10]}${raw.slice(1)}`
+      : `B${raw}`;
     // Same structure as the duplicate-key history above, built inline.
     const owner = ed25519.utils.randomPrivateKey();
     const ownerKey = `D${bytesToBase64Url(Uint8Array.of(0, ...ed25519.getPublicKey(owner))).slice(1)}`;

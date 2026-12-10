@@ -94,12 +94,18 @@ function verifiedSignatures(
 }
 
 /**
- * The public key a qb64 key names, whatever its code: `D` and `B` carry the
- * same 32 bytes after a one-character code, and a signature verifies under
- * either, so they must count as one key.
+ * The public key a qb64 key names, as its decoded bytes: `D` and `B` carry the
+ * same 32 bytes, and two spellings that differ only in pad bits decode alike,
+ * while a signature verifies under every one of them — so they count as one.
  */
 function keyIdentity(qb64: string): string {
-  return qb64.slice(1);
+  try {
+    return Array.from(decodeVerkey(qb64), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+  } catch {
+    return qb64;
+  }
 }
 
 /**
