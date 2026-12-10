@@ -1189,6 +1189,85 @@ describe("a key counts once, however often it is listed or signs", () => {
   });
 });
 
+describe("a key counts once in either of its codes", () => {
+  it("refuses one key listed as D and as B to meet a threshold of two", () => {
+    const secret = ed25519.utils.randomPrivateKey();
+    const raw = bytesToBase64Url(
+      Uint8Array.of(0, ...ed25519.getPublicKey(secret)),
+    ).slice(1);
+    const asD = `D${raw}`;
+    const asB = `B${raw}`;
+    // Same structure as the duplicate-key history above, built inline.
+    const owner = ed25519.utils.randomPrivateKey();
+    const ownerKey = `D${bytesToBase64Url(Uint8Array.of(0, ...ed25519.getPublicKey(owner))).slice(1)}`;
+    const B64 =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const frame = (
+      fields: Record<string, unknown>,
+      signers: [Uint8Array, number][],
+    ) => {
+      const dummy = "#".repeat(44);
+      const body = (size: number) =>
+        JSON.stringify({
+          v: `KERICAACAAJSON${bytesToBase64Url(Uint8Array.of((size >> 16) & 255, (size >> 8) & 255, size & 255))}.`,
+          ...fields,
+          d: dummy,
+        });
+      const dummied = body(Buffer.byteLength(body(0), "utf8"));
+      const said = recomputeEventSaid(dummied) as string;
+      const text = dummied.replace(dummy, said);
+      const sigs = signers.map(([key, index]) => {
+        const padded = new Uint8Array(66);
+        padded.set(ed25519.sign(new TextEncoder().encode(text), key), 2);
+        return `A${B64[index]}${bytesToBase64Url(padded).slice(2)}`;
+      });
+      return { said, text: `${text}-AA${B64[sigs.length]}${sigs.join("")}` };
+    };
+    const icp = frame(
+      {
+        t: "icp",
+        d: "",
+        i: ownerKey,
+        s: "0",
+        kt: "1",
+        k: [ownerKey],
+        nt: "2",
+        n: [keyDigest(asD, "I"), keyDigest(asB, "I")],
+        bt: "0",
+        b: [],
+        c: [],
+        a: [],
+      },
+      [[owner, 0]],
+    );
+    const rot = frame(
+      {
+        t: "rot",
+        d: "",
+        i: ownerKey,
+        s: "1",
+        p: icp.said,
+        kt: "2",
+        k: [asD, asB],
+        nt: "0",
+        n: [],
+        bt: "0",
+        br: [],
+        ba: [],
+        c: [],
+        a: [],
+      },
+      [
+        [secret, 0],
+        [secret, 1],
+      ],
+    );
+    const result = verifyKel(icp.text + rot.text, ownerKey);
+
+    expect("failure" in result ? result.failure.atSequence : null).toBe(1);
+  });
+});
+
 describe("an unreadable signature is an answer, not an error", () => {
   it("returns a failure the package reports as not verified", () => {
     const pkg = clone(fixture("issued"));

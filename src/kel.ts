@@ -94,6 +94,15 @@ function verifiedSignatures(
 }
 
 /**
+ * The public key a qb64 key names, whatever its code: `D` and `B` carry the
+ * same 32 bytes after a one-character code, and a signature verifies under
+ * either, so they must count as one key.
+ */
+function keyIdentity(qb64: string): string {
+  return qb64.slice(1);
+}
+
+/**
  * Signers are counted by key, not by position: a key listed twice in `k` is
  * still one signer, or one key could meet a threshold of two alone.
  */
@@ -101,7 +110,9 @@ function distinctSigners(
   signatures: IndexedSignature[],
   keys: string[],
 ): number {
-  return new Set(signatures.map((signature) => keys[signature.index])).size;
+  return new Set(
+    signatures.map((signature) => keyIdentity(keys[signature.index] ?? "")),
+  ).size;
 }
 
 /**
@@ -120,12 +131,12 @@ function revealedCommitments(
   for (const { index, ondex } of signatures) {
     const key = keys[index];
     if (ondex === undefined || key === undefined) continue;
-    if (revealing.has(key) || revealed.has(ondex)) continue;
+    if (revealing.has(keyIdentity(key)) || revealed.has(ondex)) continue;
     const commitment = committed[ondex];
     if (commitment === undefined) continue;
     if (keyDigest(key, commitment) === commitment) {
       revealed.add(ondex);
-      revealing.add(key);
+      revealing.add(keyIdentity(key));
     }
   }
   return revealed.size;
