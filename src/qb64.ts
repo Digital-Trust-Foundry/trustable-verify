@@ -13,6 +13,10 @@
  * different bytes than base64 of a zero byte followed by the digest.
  */
 
+import { blake3 } from "@noble/hashes/blake3";
+import { sha256 } from "@noble/hashes/sha2";
+import { sha3_256 } from "@noble/hashes/sha3";
+
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const B64_INDEX = new Map<string, number>(
   [...B64].map((character, index) => [character, index]),
@@ -86,12 +90,43 @@ export function decodeQb64(text: string, rawLength: number): Uint8Array {
 
 /** A 32-byte digest as a CESR BLAKE3-256 primitive (`E`). */
 export function encodeDigest(raw: Uint8Array): string {
+  return encodeDigestAs("E", raw);
+}
+
+function encodeDigestAs(code: string, raw: Uint8Array): string {
   if (raw.length !== 32) {
-    throw new Error(`a BLAKE3-256 digest is 32 bytes, got ${raw.length}`);
+    throw new Error(`a 256-bit digest is 32 bytes, got ${raw.length}`);
   }
   const padded = new Uint8Array(33);
   padded.set(raw, 1);
-  return `E${bytesToBase64Url(padded).slice(1)}`;
+  return `${code}${bytesToBase64Url(padded).slice(1)}`;
+}
+
+/**
+ * The 256-bit digests a next-key commitment may be written in, by CESR code.
+ * Each commitment names its own algorithm, so one identifier's list can mix
+ * them: our wallets commit SHA2-256 and KERI's default is BLAKE3-256.
+ */
+const KEY_DIGESTS: Record<string, (data: Uint8Array) => Uint8Array> = {
+  E: (data) => blake3(data, { dkLen: 32 }),
+  H: (data) => sha3_256(data),
+  I: (data) => sha256(data),
+};
+
+/**
+ * A public key's digest in the algorithm a commitment names — what a
+ * pre-rotation commitment holds in place of the key it hides.
+ *
+ * KERI digests the key's qb64 TEXT, not its raw bytes, and the commitment's
+ * own code says which algorithm to use. Null when that code names an
+ * algorithm this verifier does not carry: the key then cannot be shown to
+ * match, which fails closed.
+ */
+export function keyDigest(keyQb64: string, commitment: string): string | null {
+  const code = commitment[0] ?? "";
+  const hash = KEY_DIGESTS[code];
+  if (!hash) return null;
+  return encodeDigestAs(code, hash(new TextEncoder().encode(keyQb64)));
 }
 
 /** Ed25519 public key (`D`, or `B` for a non-transferable one). */
@@ -118,17 +153,37 @@ export function indexedSignatureLength(qb64: string): 88 | 92 {
   return qb64[0] === "2" ? 92 : 88;
 }
 
-/** Ed25519 indexed signature, in either the short or the big-index form. */
-export function decodeIndexedSignature(qb64: string): {
+/** An indexed signature, decoded. */
+export interface IndexedSignature {
+  /** Which key in the event's own signing list made it. */
   index: number;
+  /**
+   * Which slot of the PREVIOUS establishment event's next-key commitments the
+   * signing key reveals. Undefined for a current-only signature (`B`, `2B`),
+   * which by its code reveals none.
+   */
+  ondex?: number;
   signature: Uint8Array;
-} {
+}
+
+/**
+ * Ed25519 indexed signature, in either the short or the big-index form.
+ *
+ * The code also says whether the signing key stands in the prior next-key
+ * list: `A` at the same slot as its index, `2A` at the slot its second index
+ * names, `B` and `2B` in neither — they sign as current keys only.
+ */
+export function decodeIndexedSignature(qb64: string): IndexedSignature {
   if (qb64[0] === "A" || qb64[0] === "B") {
     const index = B64_INDEX.get(qb64[1] as string);
     if (index === undefined) {
       throw new Error(`unreadable signature index: ${String(qb64[1])}`);
     }
-    return { index, signature: decodeQb64(qb64, 64) };
+    return {
+      index,
+      ondex: qb64[0] === "A" ? index : undefined,
+      signature: decodeQb64(qb64, 64),
+    };
   }
   const code = qb64.slice(0, 2);
   if (code !== "2A" && code !== "2B") {
@@ -140,15 +195,24 @@ export function decodeIndexedSignature(qb64: string): {
     );
   }
   // The index is the first two soft characters; the two after it are the
-  // prior-next index, which says where the key sat before rotation and plays
-  // no part in checking the signature against the keys in force.
+  // prior-next index: the slot in the previous establishment event's next-key
+  // commitments that this signing key reveals. A rotation is only authorised
+  // by keys that reveal a commitment, so it is kept, not skipped.
   const index = base64Int(qb64.slice(2, 4));
   if (Number.isNaN(index)) {
     throw new Error(`unreadable signature index: ${qb64.slice(2, 4)}`);
   }
+  const ondex = base64Int(qb64.slice(4, 6));
+  if (Number.isNaN(ondex)) {
+    throw new Error(`unreadable signature prior index: ${qb64.slice(4, 6)}`);
+  }
   // Six characters of code and soft part stand where the short form has two,
   // so the extra quadlet is dropped and the rest decodes exactly as before.
-  return { index, signature: decodeQb64(`AA${qb64.slice(6)}`, 64) };
+  return {
+    index,
+    ondex: code === "2A" ? ondex : undefined,
+    signature: decodeQb64(`AA${qb64.slice(6)}`, 64),
+  };
 }
 
 /** A base64url string read as a big-endian integer, NaN when unreadable. */

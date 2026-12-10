@@ -1,6 +1,6 @@
 import { ed25519 } from "@noble/curves/ed25519";
 import { parseCesrStream, type ParsedEvent } from "./cesr.js";
-import { decodeVerkey } from "./qb64.js";
+import { decodeVerkey, keyDigest, type IndexedSignature } from "./qb64.js";
 import { recomputeEventSaid } from "./said.js";
 
 /**
@@ -12,6 +12,17 @@ import { recomputeEventSaid } from "./said.js";
  * digest, and that it is signed by the keys that were in force when it was
  * written — where "in force" is decided by the establishment events already
  * walked, never by the event proving itself.
+ *
+ * Two establishment rules sit on top of that, because without them the walk
+ * proves only that the log agrees with itself:
+ *
+ * - the inception derives the identifier: a self-addressing identifier is the
+ *   inception's own SAID, a basic one is its single key;
+ * - a rotation is authorised by keys the previous establishment event
+ *   committed to (KERI pre-rotation): enough of its signers must reveal a
+ *   committed next-key digest to meet that event's next threshold `nt`. Keys
+ *   nobody committed to may still join the new set — a newly paired device
+ *   does — so long as the committed ones sign for them.
  */
 
 export interface KelSeal {
@@ -37,7 +48,8 @@ export interface KelFailure {
   atSequence?: number;
 }
 
-const ESTABLISHMENT = new Set(["icp", "rot", "dip", "drt"]);
+const INCEPTION = new Set(["icp", "dip"]);
+const ROTATION = new Set(["rot", "drt"]);
 
 function asStringArray(value: unknown): string[] {
   return Array.isArray(value)
@@ -45,41 +57,113 @@ function asStringArray(value: unknown): string[] {
     : [];
 }
 
-function signingThreshold(event: Record<string, unknown>): number {
-  const kt = event["kt"];
+function threshold(value: unknown): number {
   // Only the simple forms are honoured. A weighted or multi-clause threshold
   // describes a policy this verifier cannot evaluate, and treating one as "1"
   // would accept a single signature where the controller demanded several.
-  if (typeof kt === "string" && /^[0-9a-f]+$/i.test(kt)) {
-    return parseInt(kt, 16);
+  if (typeof value === "string" && /^[0-9a-f]+$/i.test(value)) {
+    return parseInt(value, 16);
   }
-  if (typeof kt === "number") return kt;
+  if (typeof value === "number") return value;
   return Number.NaN;
 }
 
-function verifySignatures(
+function meets(count: number, required: number): boolean {
+  return Number.isFinite(required) && required >= 1 && count >= required;
+}
+
+/**
+ * Every signature that verifies against the key its index names. The same key
+ * may sign twice (a current-only copy beside a dual one), so callers count
+ * distinct keys and slots, never signatures.
+ */
+function verifiedSignatures(
   event: ParsedEvent,
   keys: string[],
-  threshold: number,
-): boolean {
-  if (!Number.isFinite(threshold) || threshold < 1) return false;
-
+): IndexedSignature[] {
   const message = new TextEncoder().encode(event.raw);
-  const satisfied = new Set<number>();
-
-  for (const { index, signature } of event.signatures) {
-    const key = keys[index];
-    if (key === undefined || satisfied.has(index)) continue;
-    let verkey: Uint8Array;
+  return event.signatures.filter((signature) => {
+    const key = keys[signature.index];
+    if (key === undefined) return false;
     try {
-      verkey = decodeVerkey(key);
+      return ed25519.verify(signature.signature, message, decodeVerkey(key));
     } catch {
-      continue;
+      return false;
     }
-    if (ed25519.verify(signature, message, verkey)) satisfied.add(index);
-  }
+  });
+}
 
-  return satisfied.size >= threshold;
+/**
+ * The public key a qb64 key names, as its decoded bytes: `D` and `B` carry the
+ * same 32 bytes, and two spellings that differ only in pad bits decode alike,
+ * while a signature verifies under every one of them — so they count as one.
+ */
+function keyIdentity(qb64: string): string {
+  try {
+    return Array.from(decodeVerkey(qb64), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+  } catch {
+    return qb64;
+  }
+}
+
+/**
+ * Signers are counted by key, not by position: a key listed twice in `k` is
+ * still one signer, or one key could meet a threshold of two alone.
+ */
+function distinctSigners(
+  signatures: IndexedSignature[],
+  keys: string[],
+): number {
+  return new Set(
+    signatures.map((signature) => keyIdentity(keys[signature.index] ?? "")),
+  ).size;
+}
+
+/**
+ * How many of the previous event's next-key commitments a rotation's verified
+ * signatures reveal: the signing key, digested in the commitment's own
+ * algorithm, must equal the commitment at the slot the signature names. One
+ * slot per key, so a key committed twice still counts once.
+ */
+function revealedCommitments(
+  signatures: IndexedSignature[],
+  keys: string[],
+  committed: string[],
+): number {
+  const revealed = new Set<number>();
+  const revealing = new Set<string>();
+  for (const { index, ondex } of signatures) {
+    const key = keys[index];
+    if (ondex === undefined || key === undefined) continue;
+    if (revealing.has(keyIdentity(key)) || revealed.has(ondex)) continue;
+    const commitment = committed[ondex];
+    if (commitment === undefined) continue;
+    if (keyDigest(key, commitment) === commitment) {
+      revealed.add(ondex);
+      revealing.add(keyIdentity(key));
+    }
+  }
+  return revealed.size;
+}
+
+/** Whether an inception derives the identifier it announces. */
+function derivesIdentifier(
+  sad: Record<string, unknown>,
+  said: string,
+  keys: string[],
+): boolean {
+  const prefix = sad["i"];
+  if (typeof prefix !== "string" || prefix === "") return false;
+  // Self-addressing: the identifier is this event's SAID, which the walk has
+  // already recomputed over the event with both fields blanked.
+  if (prefix === said) return true;
+  // Basic: the identifier is the one key it was made from, transferable (`D`)
+  // or not (`B`, which commits to no next key).
+  if (keys.length !== 1 || keys[0] !== prefix) return false;
+  if (prefix[0] === "D") return true;
+  return prefix[0] === "B" && asStringArray(sad["n"]).length === 0;
 }
 
 /**
@@ -92,13 +176,33 @@ export function verifyKel(
   stream: string,
   issuerAid: string,
 ): { kel: VerifiedKel } | { failure: KelFailure } {
-  const events = parseCesrStream(stream);
+  // A malformed attachment is an answer about the package, like any other
+  // unverifiable log: it comes back as a failure, never as a thrown error.
+  let events: ParsedEvent[];
+  try {
+    events = parseCesrStream(stream);
+  } catch (error) {
+    return {
+      failure: {
+        reason: `The packaged KEL could not be read: ${error instanceof Error ? error.message : String(error)}`,
+      },
+    };
+  }
   if (events.length === 0) {
-    return { failure: { reason: "The packaged KEL contains no readable events" } };
+    return {
+      failure: { reason: "The packaged KEL contains no readable events" },
+    };
   }
 
   let keys: string[] = [];
-  let threshold = Number.NaN;
+  let signingThreshold = Number.NaN;
+  // What the last establishment event committed to for the next rotation.
+  let committed: string[] = [];
+  let committedThreshold = Number.NaN;
+  // An establishment event that commits to no next keys ends the identifier:
+  // non-transferable from its inception, or abandoned by a rotation. Nothing
+  // may follow it, or whoever later held those keys could keep anchoring.
+  let ended = false;
   let previousSaid: string | null = null;
   let expectedSequence = 0;
   const anchors: KelSeal[] = [];
@@ -149,13 +253,52 @@ export function verifyKel(
       };
     }
 
+    const inception = INCEPTION.has(type);
+    const rotation = ROTATION.has(type);
+
+    if (ended) {
+      return {
+        failure: {
+          reason: `Event ${sequence} follows an establishment event that committed to no next keys — the identifier could not change keys or sign again`,
+          atSequence: sequence,
+        },
+      };
+    }
+
+    if (sequence === 0 && !inception) {
+      return {
+        failure: {
+          reason: `Event 0 is "${type || "untyped"}", not an inception — a key history starts where its identifier was made`,
+          atSequence: sequence,
+        },
+      };
+    }
+    if (sequence > 0 && inception) {
+      return {
+        failure: {
+          reason: `Event ${sequence} is a second inception — after the first, keys change only by rotation`,
+          atSequence: sequence,
+        },
+      };
+    }
+
     // Establishment events carry the keys that sign them; everything else is
     // signed by whatever the last establishment event put in force. Reading an
     // interaction event's own `k` would let a forged event nominate the keys
-    // that make it valid.
-    if (ESTABLISHMENT.has(type)) {
+    // that make it valid — and a rotation's own `k` is only trusted once the
+    // commitment check below has passed.
+    if (inception || rotation) {
       keys = asStringArray(sad["k"]);
-      threshold = signingThreshold(sad);
+      signingThreshold = threshold(sad["kt"]);
+    }
+
+    if (inception && !derivesIdentifier(sad, said, keys)) {
+      return {
+        failure: {
+          reason: `Event 0 does not derive the identifier ${issuerAid} — the history was started for a different identifier`,
+          atSequence: sequence,
+        },
+      };
     }
 
     if (keys.length === 0) {
@@ -167,13 +310,43 @@ export function verifyKel(
       };
     }
 
-    if (!verifySignatures(event, keys, threshold)) {
+    const verified = verifiedSignatures(event, keys);
+    if (!meets(distinctSigners(verified, keys), signingThreshold)) {
       return {
         failure: {
           reason: `Event ${sequence} is not signed by the keys in force at that point`,
           atSequence: sequence,
         },
       };
+    }
+
+    if (rotation) {
+      if (committed.length === 0) {
+        return {
+          failure: {
+            reason: `Event ${sequence} rotates keys, but the previous establishment event committed to no next keys`,
+            atSequence: sequence,
+          },
+        };
+      }
+      const revealed = revealedCommitments(verified, keys, committed);
+      if (!meets(revealed, committedThreshold)) {
+        const required = Number.isFinite(committedThreshold)
+          ? `${committedThreshold} required`
+          : "and its next threshold is not a plain count this verifier can evaluate";
+        return {
+          failure: {
+            reason: `Event ${sequence} is a rotation not authorised by the next keys the previous establishment event committed to: ${revealed} committed key${revealed === 1 ? "" : "s"} signed it, ${required}`,
+            atSequence: sequence,
+          },
+        };
+      }
+    }
+
+    if (inception || rotation) {
+      committed = asStringArray(sad["n"]);
+      committedThreshold = threshold(sad["nt"]);
+      ended = committed.length === 0;
     }
 
     const seals = sad["a"];

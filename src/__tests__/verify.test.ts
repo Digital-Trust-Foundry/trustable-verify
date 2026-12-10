@@ -7,7 +7,14 @@ import { verifyKel } from "../kel.js";
 import { parseCesrStream } from "../cesr.js";
 import { satisfiedRound } from "../approvals.js";
 import { boundPolicy, sadFromCesr } from "../acdc.js";
-import { base64Int, decodeIndexedSignature } from "../qb64.js";
+import {
+  base64Int,
+  bytesToBase64Url,
+  decodeIndexedSignature,
+  keyDigest,
+} from "../qb64.js";
+import { recomputeEventSaid } from "../said.js";
+import { ed25519 } from "@noble/curves/ed25519";
 
 /** A framed ACDC carrying one signature policy, for reading the policy back. */
 function policyCesr(threshold: number): string {
@@ -881,5 +888,409 @@ describe("big-index signatures", () => {
     const result = verifyPackage(rewritten);
     expect(result.trustReport.steps.kelDiscovery.status).not.toBe("failed");
     expect(result.authenticity.established).toBe(true);
+  });
+});
+
+/**
+ * A rotation appended to a real log, to a fresh key nobody committed to and
+ * signed by that key: a well-formed event with a correct size, SAID, prior
+ * digest and signature, in whichever framing the log already uses.
+ */
+function appendUncommittedRotation(kel: string): string {
+  const events = parseCesrStream(kel);
+  const inception = events[0]!.sad;
+  const last = events[events.length - 1]!.sad;
+  const secret = ed25519.utils.randomPrivateKey();
+  const key = `D${bytesToBase64Url(Uint8Array.of(0, ...ed25519.getPublicKey(secret))).slice(1)}`;
+
+  const version = inception["v"] as string;
+  const spell = (size: number) =>
+    version.endsWith("_")
+      ? `${version.slice(0, -7)}${size.toString(16).padStart(6, "0")}_`
+      : `${version.slice(0, -5)}${bytesToBase64Url(
+          Uint8Array.of((size >> 16) & 255, (size >> 8) & 255, size & 255),
+        )}.`;
+  const dummy = "#".repeat(44);
+  const body = (size: number) =>
+    JSON.stringify({
+      v: spell(size),
+      t: "rot",
+      d: dummy,
+      i: inception["i"],
+      s: (parseInt(last["s"] as string, 16) + 1).toString(16),
+      p: last["d"],
+      kt: "1",
+      k: [key],
+      nt: "0",
+      n: [],
+      bt: "0",
+      br: [],
+      ba: [],
+      a: [],
+    });
+  const dummied = body(Buffer.byteLength(body(0), "utf8"));
+  const raw = dummied.replace(dummy, recomputeEventSaid(dummied) as string);
+
+  const signature = new Uint8Array(66);
+  signature.set(ed25519.sign(new TextEncoder().encode(raw), secret), 2);
+  return `${kel}${raw}-AABAA${bytesToBase64Url(signature).slice(2)}`;
+}
+
+describe("rotations are authorised by the keys committed before them", () => {
+  /**
+   * KERI pre-rotation. Every establishment event commits to the digests of the
+   * keys that may sign the next rotation, and that rotation counts only when
+   * enough of its signers reveal one of those digests to meet the committed
+   * next threshold. The fixtures are minted and replayed by keripy, whose
+   * verdict travels with each one: the walk has to agree with it, case by case.
+   */
+  const cases = JSON.parse(
+    readFileSync(
+      fileURLToPath(new URL("../../fixtures/rotations.json", import.meta.url)),
+      "utf8",
+    ),
+  ) as Record<
+    string,
+    { expect: "valid" | "invalid"; keripy: string; aid: string; kel: string }
+  >;
+
+  it.each(Object.entries(cases))("%s: the same verdict as keripy", (_, c) => {
+    const result = verifyKel(c.kel, c.aid);
+    const valid = "kel" in result;
+
+    expect(valid).toBe(c.expect === "valid");
+    expect(valid).toBe(c.keripy === "accepted");
+  });
+
+  it("names the event keripy refuses, in every refused case", () => {
+    const refused = Object.entries(cases).filter(
+      ([, c]) => c.expect === "invalid",
+    );
+    expect(refused.length).toBeGreaterThanOrEqual(7);
+    for (const [name, c] of refused) {
+      const result = verifyKel(c.kel, c.aid);
+      if (!("failure" in result)) throw new Error(`${name} verified`);
+      const at = Number(/rejected at event (\d+)/.exec(c.keripy)?.[1]);
+      expect(result.failure.atSequence, name).toBe(at);
+      expect(result.failure.reason, name).toContain(`Event ${at} `);
+    }
+  });
+
+  it("lets a key nobody committed to join, when a committed key signs for it", () => {
+    // Pairing: the owner's committed key admits the joiner's current key, and
+    // the joiner later rotates from the second commitment slot. A rule that
+    // asked every new key to match a commitment would refuse both.
+    const { aid, kel } = cases["paired"]!;
+    const rotations = parseCesrStream(kel).filter((e) => e.sad["t"] === "rot");
+
+    expect((rotations[0]!.sad["k"] as string[]).length).toBe(2);
+    expect(rotations.map((e) => e.signatures[0]!.ondex)).toEqual([0, 1]);
+    expect("kel" in verifyKel(kel, aid)).toBe(true);
+  });
+
+  it("follows a recovery from slot 1 and back to slot 0", () => {
+    const rotations = parseCesrStream(cases["recovery"]!.kel).filter(
+      (e) => e.sad["t"] === "rot",
+    );
+    expect(rotations.map((e) => e.signatures[0]!.ondex)).toEqual([1, 0]);
+  });
+
+  it("reads all three next-key digest codes", () => {
+    const codes = new Set(
+      ["one-device", "paired", "recovery"].map(
+        (name) =>
+          (parseCesrStream(cases[name]!.kel)[0]!.sad["n"] as string[])[0]![0],
+      ),
+    );
+    expect([...codes].sort()).toEqual(["E", "H", "I"]);
+    // A code this verifier does not carry cannot be shown to match: fails closed.
+    expect(keyDigest("D".padEnd(44, "A"), "F".padEnd(44, "A"))).toBeNull();
+  });
+
+  it("refuses a rotation appended to a real log", () => {
+    const log = JSON.parse(
+      readFileSync(
+        fileURLToPath(
+          new URL("../../fixtures/keri-2.0-kel.json", import.meta.url),
+        ),
+        "utf8",
+      ),
+    ) as { issuer_aid: string; kel: string };
+    const result = verifyKel(
+      appendUncommittedRotation(log.kel),
+      log.issuer_aid,
+    );
+
+    expect("failure" in result ? result.failure.reason : null).toContain(
+      "Event 4 is a rotation not authorised by the next keys the previous establishment event committed to",
+    );
+  });
+
+  it("does not verify a package whose issuer log carries such a rotation", () => {
+    const pkg = clone(fixture("issued"));
+    pkg.kel = appendUncommittedRotation(pkg.kel as string);
+    const result = verifyPackage(pkg);
+
+    expect(result.isValid).toBe(false);
+    expect(result.trustReport.steps.kelDiscovery.status).toBe("failed");
+    expect(result.trustReport.steps.kelDiscovery.details).toContain(
+      "is a rotation not authorised by the next keys the previous establishment event committed to",
+    );
+  });
+
+  it("does not count an approval whose signer log carries such a rotation", () => {
+    const pkg = clone(fixture("approved"));
+    const approval = pkg.approvals![0]!;
+    approval.kel = appendUncommittedRotation(approval.kel as string);
+    const result = verifyPackage(pkg);
+    const details = result.trustReport.steps.approvalCompletion?.details ?? "";
+
+    expect(result.trustReport.steps.approvalCompletion?.status).toBe("failed");
+    expect(details).toContain("does not verify");
+    expect(details).toContain(
+      "is a rotation not authorised by the next keys the previous establishment event committed to",
+    );
+    expect(result.isValid).toBe(false);
+  });
+});
+
+describe("which commitment a signature reveals", () => {
+  const kel = fixture("issued").kel as string;
+  const short = kel.slice(
+    kel.indexOf("-AAB") + 4,
+    kel.indexOf("-AAB") + 4 + 88,
+  );
+  const body = short.slice(2);
+
+  it("reads it off the code", () => {
+    // `A`: the same slot as its index. `B`: current only, none.
+    expect(decodeIndexedSignature(`AC${body}`).ondex).toBe(2);
+    expect(decodeIndexedSignature(`BC${body}`).ondex).toBeUndefined();
+    // `2A`: its own second index. `2B`: current only, none.
+    expect(decodeIndexedSignature(`2AACAB${body}`)).toMatchObject({
+      index: 2,
+      ondex: 1,
+    });
+    expect(decodeIndexedSignature(`2BACAA${body}`).ondex).toBeUndefined();
+  });
+});
+
+describe("a key counts once, however often it is listed or signs", () => {
+  const B64 =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const V2 = "KERICAACAAJSONAAAA.";
+
+  function newKey() {
+    const secret = ed25519.utils.randomPrivateKey();
+    const pub = ed25519.getPublicKey(secret);
+    return {
+      secret,
+      qb64: `D${bytesToBase64Url(Uint8Array.of(0, ...pub)).slice(1)}`,
+    };
+  }
+
+  /** A KERI 2.0 event with its size and SAID, then its signatures. */
+  function signed(
+    fields: Record<string, unknown>,
+    signers: { secret: Uint8Array; index: number }[],
+  ): { raw: string; said: string; text: string } {
+    const dummy = "#".repeat(44);
+    const body = (size: number) =>
+      JSON.stringify({
+        v: `${V2.slice(0, -5)}${bytesToBase64Url(
+          Uint8Array.of((size >> 16) & 255, (size >> 8) & 255, size & 255),
+        )}.`,
+        ...fields,
+        d: dummy,
+      });
+    const dummied = body(Buffer.byteLength(body(0), "utf8"));
+    const said = recomputeEventSaid(dummied) as string;
+    const raw = dummied.replace(dummy, said);
+    const sigs = signers.map(({ secret, index }) => {
+      const padded = new Uint8Array(66);
+      padded.set(ed25519.sign(new TextEncoder().encode(raw), secret), 2);
+      return `A${B64[index]}${bytesToBase64Url(padded).slice(2)}`;
+    });
+    return { raw, said, text: `${raw}-AA${B64[sigs.length]}${sigs.join("")}` };
+  }
+
+  /** A basic identifier committing two next slots, then rotating to `next`. */
+  function history(
+    first: string,
+    second: string,
+    next: [ReturnType<typeof newKey>, ReturnType<typeof newKey>],
+  ) {
+    const owner = newKey();
+    const icp = signed(
+      {
+        t: "icp",
+        d: "",
+        i: owner.qb64,
+        s: "0",
+        kt: "1",
+        k: [owner.qb64],
+        nt: "2",
+        n: [first, second],
+        bt: "0",
+        b: [],
+        c: [],
+        a: [],
+      },
+      [{ secret: owner.secret, index: 0 }],
+    );
+    const rot = signed(
+      {
+        t: "rot",
+        d: "",
+        i: owner.qb64,
+        s: "1",
+        p: icp.said,
+        kt: "2",
+        k: [next[0].qb64, next[1].qb64],
+        nt: "0",
+        n: [],
+        bt: "0",
+        br: [],
+        ba: [],
+        c: [],
+        a: [],
+      },
+      [
+        { secret: next[0].secret, index: 0 },
+        { secret: next[1].secret, index: 1 },
+      ],
+    );
+    return { aid: owner.qb64, kel: icp.text + rot.text };
+  }
+
+  it("accepts two distinct committed keys meeting a threshold of two", () => {
+    const a = newKey();
+    const b = newKey();
+    const { aid, kel } = history(
+      keyDigest(a.qb64, "I") as string,
+      keyDigest(b.qb64, "H") as string,
+      [a, b],
+    );
+    expect(
+      "failure" in verifyKel(kel, aid) ? verifyKel(kel, aid) : null,
+    ).toBeNull();
+  });
+
+  it("refuses one key committed twice and listed twice", () => {
+    const k = newKey();
+    const { aid, kel } = history(
+      keyDigest(k.qb64, "I") as string,
+      keyDigest(k.qb64, "H") as string,
+      [k, k],
+    );
+    const result = verifyKel(kel, aid);
+
+    expect("failure" in result ? result.failure.atSequence : null).toBe(1);
+  });
+});
+
+describe("a key counts once in either of its codes", () => {
+  it.each([
+    ["as D and as B", false],
+    ["in two pad-bit spellings", true],
+  ])("refuses one key listed %s to meet a threshold of two", (_, ALIAS) => {
+    const secret = ed25519.utils.randomPrivateKey();
+    const raw = bytesToBase64Url(
+      Uint8Array.of(0, ...ed25519.getPublicKey(secret)),
+    ).slice(1);
+    const asD = `D${raw}`;
+    // The other spelling: the B code, or (with ALIAS set) the same D key with
+    // one of the pad bits in its second character flipped.
+    const B64x =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const asB = ALIAS
+      ? `D${B64x[B64x.indexOf(raw[0]!) ^ 0x10]}${raw.slice(1)}`
+      : `B${raw}`;
+    // Same structure as the duplicate-key history above, built inline.
+    const owner = ed25519.utils.randomPrivateKey();
+    const ownerKey = `D${bytesToBase64Url(Uint8Array.of(0, ...ed25519.getPublicKey(owner))).slice(1)}`;
+    const B64 =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const frame = (
+      fields: Record<string, unknown>,
+      signers: [Uint8Array, number][],
+    ) => {
+      const dummy = "#".repeat(44);
+      const body = (size: number) =>
+        JSON.stringify({
+          v: `KERICAACAAJSON${bytesToBase64Url(Uint8Array.of((size >> 16) & 255, (size >> 8) & 255, size & 255))}.`,
+          ...fields,
+          d: dummy,
+        });
+      const dummied = body(Buffer.byteLength(body(0), "utf8"));
+      const said = recomputeEventSaid(dummied) as string;
+      const text = dummied.replace(dummy, said);
+      const sigs = signers.map(([key, index]) => {
+        const padded = new Uint8Array(66);
+        padded.set(ed25519.sign(new TextEncoder().encode(text), key), 2);
+        return `A${B64[index]}${bytesToBase64Url(padded).slice(2)}`;
+      });
+      return { said, text: `${text}-AA${B64[sigs.length]}${sigs.join("")}` };
+    };
+    const icp = frame(
+      {
+        t: "icp",
+        d: "",
+        i: ownerKey,
+        s: "0",
+        kt: "1",
+        k: [ownerKey],
+        nt: "2",
+        n: [keyDigest(asD, "I"), keyDigest(asB, "I")],
+        bt: "0",
+        b: [],
+        c: [],
+        a: [],
+      },
+      [[owner, 0]],
+    );
+    const rot = frame(
+      {
+        t: "rot",
+        d: "",
+        i: ownerKey,
+        s: "1",
+        p: icp.said,
+        kt: "2",
+        k: [asD, asB],
+        nt: "0",
+        n: [],
+        bt: "0",
+        br: [],
+        ba: [],
+        c: [],
+        a: [],
+      },
+      [
+        [secret, 0],
+        [secret, 1],
+      ],
+    );
+    const result = verifyKel(icp.text + rot.text, ownerKey);
+
+    expect("failure" in result ? result.failure.atSequence : null).toBe(1);
+  });
+});
+
+describe("an unreadable signature is an answer, not an error", () => {
+  it("returns a failure the package reports as not verified", () => {
+    const pkg = clone(fixture("issued"));
+    const kel = pkg.kel as string;
+    const at = kel.indexOf("-AAB") + 4;
+    const sig = kel.slice(at, at + 88);
+    pkg.kel = `${kel.slice(0, at)}2AAA!A${sig.slice(2)}${kel.slice(at + 88)}`;
+
+    const result = verifyKel(pkg.kel, pkg.issuer_aid);
+    expect("failure" in result ? result.failure.reason : null).toContain(
+      "could not be read",
+    );
+    const report = verifyPackage(pkg);
+    expect(report.isValid).toBe(false);
+    expect(report.trustReport.steps.kelDiscovery.status).toBe("failed");
   });
 });
