@@ -93,8 +93,15 @@ function verifiedSignatures(
   });
 }
 
-function distinctSigners(signatures: IndexedSignature[]): number {
-  return new Set(signatures.map((signature) => signature.index)).size;
+/**
+ * Signers are counted by key, not by position: a key listed twice in `k` is
+ * still one signer, or one key could meet a threshold of two alone.
+ */
+function distinctSigners(
+  signatures: IndexedSignature[],
+  keys: string[],
+): number {
+  return new Set(signatures.map((signature) => keys[signature.index])).size;
 }
 
 /**
@@ -109,17 +116,16 @@ function revealedCommitments(
   committed: string[],
 ): number {
   const revealed = new Set<number>();
-  const revealing = new Set<number>();
+  const revealing = new Set<string>();
   for (const { index, ondex } of signatures) {
-    if (ondex === undefined || revealing.has(index) || revealed.has(ondex)) {
-      continue;
-    }
-    const commitment = committed[ondex];
     const key = keys[index];
-    if (commitment === undefined || key === undefined) continue;
+    if (ondex === undefined || key === undefined) continue;
+    if (revealing.has(key) || revealed.has(ondex)) continue;
+    const commitment = committed[ondex];
+    if (commitment === undefined) continue;
     if (keyDigest(key, commitment) === commitment) {
       revealed.add(ondex);
-      revealing.add(index);
+      revealing.add(key);
     }
   }
   return revealed.size;
@@ -153,9 +159,22 @@ export function verifyKel(
   stream: string,
   issuerAid: string,
 ): { kel: VerifiedKel } | { failure: KelFailure } {
-  const events = parseCesrStream(stream);
+  // A malformed attachment is an answer about the package, like any other
+  // unverifiable log: it comes back as a failure, never as a thrown error.
+  let events: ParsedEvent[];
+  try {
+    events = parseCesrStream(stream);
+  } catch (error) {
+    return {
+      failure: {
+        reason: `The packaged KEL could not be read: ${error instanceof Error ? error.message : String(error)}`,
+      },
+    };
+  }
   if (events.length === 0) {
-    return { failure: { reason: "The packaged KEL contains no readable events" } };
+    return {
+      failure: { reason: "The packaged KEL contains no readable events" },
+    };
   }
 
   let keys: string[] = [];
@@ -275,7 +294,7 @@ export function verifyKel(
     }
 
     const verified = verifiedSignatures(event, keys);
-    if (!meets(distinctSigners(verified), signingThreshold)) {
+    if (!meets(distinctSigners(verified, keys), signingThreshold)) {
       return {
         failure: {
           reason: `Event ${sequence} is not signed by the keys in force at that point`,
