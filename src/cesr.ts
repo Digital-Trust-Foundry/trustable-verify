@@ -89,18 +89,21 @@ interface Counter {
  * The counter at `at`, or null when none starts there.
  *
  * A counter is four characters: `-`, a letter, and a two-character count. One
- * counting past 4095 is eight: `--`, a letter, and a five-character count.
+ * counting past 4095 is eight: `--`, a letter, and a five-character count. CESR
+ * 1.0 first spelled that longer one `-0`, and it is reported here as `--`.
  */
 function readCounter(text: string, at: number): Counter | null {
   if (text[at] !== "-") return null;
-  const [hard, size] = text[at + 1] === "-" ? [3, 8] : [2, 4];
+  const big = text[at + 1] === "-" || text[at + 1] === "0";
+  const [hard, size] = big ? [3, 8] : [2, 4];
   if (at + size > text.length) return null;
   const digits = text.slice(at + hard, at + size);
   const count = base64Int(digits);
   if (Number.isNaN(count)) {
     throw new Error(`unreadable counter count: ${digits}`);
   }
-  return { code: text.slice(at, at + hard), count, size };
+  const letter = text[at + hard - 1] as string;
+  return { code: big ? `--${letter}` : `-${letter}`, count, size };
 }
 
 /**
@@ -127,7 +130,7 @@ function readControllerSignatures(attachment: string): IndexedSignature[] {
     const { code, count } = counter;
     cursor += counter.size;
 
-    if (code === "-A") {
+    if (code === "-A" || code === "--A") {
       for (let i = 0; i < count; i += 1) {
         // 88 or 92 characters, decided by the code in front: a rotated
         // identifier signs in the longer big-index form.

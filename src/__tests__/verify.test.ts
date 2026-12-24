@@ -1373,6 +1373,21 @@ describe("a key event log exported in either attachment framing", () => {
     expect(parseCesrStream(kel)).toEqual(parseCesrStream(log["cesr-2.0"]));
   });
 
+  it("reads both spellings of the big 1.0 counters", () => {
+    const [event] = parseCesrStream(log["cesr-1.0"]);
+    const { raw, signatures } = event!;
+    const stream = log["cesr-1.0"];
+    const group = stream.slice(raw.length, stream.indexOf('{"v"', raw.length));
+    expect(group.slice(0, 2)).toBe("-V");
+
+    for (const dash of ["--", "-0"]) {
+      const big = `${dash}VAAA${group.slice(2, 4)}${group.slice(4)}`;
+      const [read] = parseCesrStream(raw + big);
+      expect(read!.signatures).toEqual(signatures);
+      expect(read!.signatures).not.toHaveLength(0);
+    }
+  });
+
   it("reads signatures that stand outside a group", () => {
     const kel = log["cesr-2.0"].replace(/\}-C../g, "}");
     expect(kel).not.toBe(log["cesr-2.0"]);
