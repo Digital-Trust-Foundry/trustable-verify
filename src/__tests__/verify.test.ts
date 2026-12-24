@@ -1294,3 +1294,120 @@ describe("an unreadable signature is an answer, not an error", () => {
     expect(report.trustReport.steps.kelDiscovery.status).toBe("failed");
   });
 });
+
+describe("a key event log exported in either attachment framing", () => {
+  /**
+   * keripy 2.0 wraps an event's signatures in a CESR 1.0 group (`-V`, then
+   * `-A` counting signatures), keripy 2.1 in a CESR 2.0 one (`-C`, then `-K`
+   * counting quadlets). Archived packages carry the first and new ones will
+   * carry the second. The fixture is one log, exported by each version.
+   */
+  const log = JSON.parse(
+    readFileSync(
+      fileURLToPath(new URL("../../fixtures/framings.json", import.meta.url)),
+      "utf8",
+    ),
+  ) as { aid: string; "cesr-1.0": string; "cesr-2.0": string };
+  const framings = ["cesr-1.0", "cesr-2.0"] as const;
+  const B64 =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+  it("differs only in the wrapping", () => {
+    expect(log["cesr-1.0"]).toContain("}-V");
+    expect(log["cesr-1.0"]).not.toContain("}-C");
+    expect(log["cesr-2.0"]).toContain("}-C");
+    expect(log["cesr-2.0"]).not.toContain("}-V");
+  });
+
+  it.each(framings)("%s: verifies, with every anchored seal", (framing) => {
+    const result = verifyKel(log[framing], log.aid);
+
+    expect("failure" in result ? result.failure.reason : null).toBeNull();
+    if ("failure" in result) return;
+    expect(result.kel.anchors).toHaveLength(2);
+  });
+
+  it("reads the same events and the same signatures from both", () => {
+    const [before, after] = framings.map((f) => parseCesrStream(log[f]));
+
+    // Five events, the fourth signed twice: once by a key that reveals the
+    // second commitment slot, in the longer big-index form.
+    expect(after!.map((e) => e.signatures.length)).toEqual([1, 1, 1, 2, 1]);
+    expect(after![3]!.signatures[0]!.ondex).toBe(1);
+    expect(after).toEqual(before);
+  });
+
+  it("does not take a witness receipt for a controller signature", () => {
+    // Both sit in the same group and have the same shape; only the counter in
+    // front tells them apart. Relabel the controller's as a witness's.
+    const kel = log["cesr-2.0"].replace(/\}(-C..)-K/, "}$1-L");
+    expect(kel).not.toBe(log["cesr-2.0"]);
+
+    expect(parseCesrStream(kel)[0]!.signatures).toEqual([]);
+    expect("failure" in verifyKel(kel, log.aid)).toBe(true);
+  });
+
+  it("steps over a group it does not read to reach the signatures", () => {
+    // A 2.0 count is a length, so the order of the groups must not matter.
+    const kel = log["cesr-2.0"].replace(
+      /\}(-C..)(-K.{90})(-L.{178})/g,
+      "}$1$3$2",
+    );
+    expect(kel).not.toBe(log["cesr-2.0"]);
+
+    expect("kel" in verifyKel(kel, log.aid)).toBe(true);
+  });
+
+  it("reads the big form of the counters", () => {
+    // Written past 4095 quadlets, legal below it: `--C` and five characters.
+    const kel = log["cesr-2.0"].replace(
+      /\}-C(..)-K(..)/g,
+      (_, group: string, sigs: string) => {
+        // The inner counter grows by one quadlet, so the group does too.
+        const grown = B64[B64.indexOf(group[1]!) + 1]!;
+        return `}--CAAA${group[0]}${grown}--KAAA${sigs}`;
+      },
+    );
+    expect(kel).not.toBe(log["cesr-2.0"]);
+
+    expect(parseCesrStream(kel)).toEqual(parseCesrStream(log["cesr-2.0"]));
+  });
+
+  it("reads signatures that stand outside a group", () => {
+    const kel = log["cesr-2.0"].replace(/\}-C../g, "}");
+    expect(kel).not.toBe(log["cesr-2.0"]);
+
+    expect("kel" in verifyKel(kel, log.aid)).toBe(true);
+  });
+
+  it.each([
+    ["the attachment group", /\}-C../g, "}-C__"],
+    ["the signatures inside it", /\}(-C..)-K../g, "}$1-K__"],
+  ])("reads nothing when %s claims more than it holds", (_, at, claim) => {
+    const kel = log["cesr-2.0"].replace(at, claim);
+    expect(kel).not.toBe(log["cesr-2.0"]);
+
+    expect(parseCesrStream(kel).every((e) => e.signatures.length === 0)).toBe(
+      true,
+    );
+    expect("failure" in verifyKel(kel, log.aid)).toBe(true);
+  });
+
+  it("still refuses a signature that does not match", () => {
+    const at = log["cesr-2.0"].indexOf("-KAW") + 10;
+    const flipped = log["cesr-2.0"][at] === "x" ? "y" : "x";
+    const kel = `${log["cesr-2.0"].slice(0, at)}${flipped}${log["cesr-2.0"].slice(at + 1)}`;
+
+    expect("failure" in verifyKel(kel, log.aid)).toBe(true);
+  });
+
+  it("does not take 1.0 receipt couples for an attachment group", () => {
+    // `-C` counts receipt couples in 1.0: a witness key, then its signature.
+    // A key is free to hold characters that look like a counter.
+    const events = parseCesrStream(log["cesr-1.0"]);
+    const key = "BAAA-AAB".padEnd(44, "A");
+    const receipt = `${events[0]!.raw}-CAB${key}${"0B".padEnd(88, "A")}`;
+
+    expect(parseCesrStream(receipt)[0]!.signatures).toEqual([]);
+  });
+});
