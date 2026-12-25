@@ -77,34 +77,60 @@ function declaredSize(match: RegExpExecArray): number {
     : base64Int(groups["b64"] as string);
 }
 
-/** Counter codes whose count is a number of 4-character quadlets. */
-const QUADLET_COUNTERS = new Set(["-V", "-0V"]);
+interface Counter {
+  /** `-A`, or `--A` in the big form. */
+  code: string;
+  count: number;
+  /** Characters the counter itself takes. */
+  size: number;
+}
 
-function readCount(text: string, at: number): number {
-  const count = text.slice(at, at + 2);
-  const value = base64Int(count);
-  if (Number.isNaN(value)) {
-    throw new Error(`unreadable counter count: ${count}`);
+/**
+ * The counter at `at`, or null when none starts there.
+ *
+ * A counter is four characters: `-`, a letter, and a two-character count. One
+ * counting past 4095 is eight: `--`, a letter, and a five-character count. CESR
+ * 1.0 first spelled that longer one `-0`, and it is reported here as `--`.
+ */
+function readCounter(text: string, at: number): Counter | null {
+  if (text[at] !== "-") return null;
+  const big = text[at + 1] === "-" || text[at + 1] === "0";
+  const [hard, size] = big ? [3, 8] : [2, 4];
+  if (at + size > text.length) return null;
+  const digits = text.slice(at + hard, at + size);
+  const count = base64Int(digits);
+  if (Number.isNaN(count)) {
+    throw new Error(`unreadable counter count: ${digits}`);
   }
-  return value;
+  const letter = text[at + hard - 1] as string;
+  return { code: big ? `--${letter}` : `-${letter}`, count, size };
 }
 
 /**
  * Controller signatures out of one attachment blob.
  *
- * Only `-A` (controller indexed signatures) is read. An outer `-V` group is
- * stepped into rather than skipped, because that is where KERIA puts them.
+ * Attachments come in two framings, and the same letter means different things
+ * in each, so the outer group decides how its contents are read:
+ *
+ * - CESR 1.0: a `-V` group around `-A` controller signatures, counted one by
+ *   one. `-V` is stepped into rather than skipped, because that is where KERIA
+ *   puts them.
+ * - CESR 2.0: a `-C` group around `-K` controller signatures, where every
+ *   count is a length in quadlets.
+ *
+ * The events and the signatures inside are the same bytes either way.
  */
 function readControllerSignatures(attachment: string): IndexedSignature[] {
   const found: IndexedSignature[] = [];
   let cursor = 0;
 
-  while (cursor + 4 <= attachment.length && attachment[cursor] === "-") {
-    const code = attachment.slice(cursor, cursor + 2);
-    const count = readCount(attachment, cursor + 2);
-    cursor += 4;
+  for (;;) {
+    const counter = readCounter(attachment, cursor);
+    if (!counter) return found;
+    const { code, count } = counter;
+    cursor += counter.size;
 
-    if (code === "-A") {
+    if (code === "-A" || code === "--A") {
       for (let i = 0; i < count; i += 1) {
         // 88 or 92 characters, decided by the code in front: a rotated
         // identifier signs in the longer big-index form.
@@ -119,9 +145,28 @@ function readControllerSignatures(attachment: string): IndexedSignature[] {
       continue;
     }
 
-    if (QUADLET_COUNTERS.has(code)) {
+    if (code === "-V" || code === "--V") {
       // An attachment group states the size of everything inside it, so its
       // contents are parsed in place — descending is what finds the signatures.
+      continue;
+    }
+
+    // In 1.0 `-C` counts receipt couples, which open with a key. In 2.0 it is
+    // the attachment group, which always opens with another counter.
+    if ((code === "-C" || code === "--C") && attachment[cursor] === "-") {
+      const end = cursor + count * 4;
+      if (end > attachment.length) return found;
+      found.push(...readQuadletGroups(attachment.slice(cursor, end)));
+      cursor = end;
+      continue;
+    }
+
+    // No 1.0 counter is spelled `-K`, so 2.0 signatures may also stand alone.
+    if (code === "-K" || code === "--K") {
+      const end = cursor + count * 4;
+      if (end > attachment.length) return found;
+      found.push(...readSignatures(attachment.slice(cursor, end)));
+      cursor = end;
       continue;
     }
 
@@ -130,7 +175,41 @@ function readControllerSignatures(attachment: string): IndexedSignature[] {
     // signatures found so far are returned rather than guessed past.
     return found;
   }
+}
 
+/**
+ * Controller signatures out of a CESR 2.0 attachment group.
+ *
+ * Every counter in one states its length in quadlets, so a group this verifier
+ * does not read (witness receipts, first-seen dates) is stepped over exactly.
+ */
+function readQuadletGroups(group: string): IndexedSignature[] {
+  const found: IndexedSignature[] = [];
+  let cursor = 0;
+
+  for (;;) {
+    const counter = readCounter(group, cursor);
+    if (!counter) return found;
+    const start = cursor + counter.size;
+    const end = start + counter.count * 4;
+    if (end > group.length) return found;
+    if (counter.code === "-K" || counter.code === "--K") {
+      found.push(...readSignatures(group.slice(start, end)));
+    }
+    cursor = end;
+  }
+}
+
+/** Indexed signatures laid end to end, filling the whole of `text`. */
+function readSignatures(text: string): IndexedSignature[] {
+  const found: IndexedSignature[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const length = indexedSignatureLength(text.slice(cursor, cursor + 2));
+    if (cursor + length > text.length) return found;
+    found.push(decodeIndexedSignature(text.slice(cursor, cursor + length)));
+    cursor += length;
+  }
   return found;
 }
 

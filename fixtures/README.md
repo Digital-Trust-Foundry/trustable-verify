@@ -42,6 +42,13 @@ compatibility break for anyone who archived a package.
   the point: a reader that handles only one of them looks correct against
   whichever it was written for.
 
+- `framings.json` — one witnessed key event log, exported twice: by keripy
+  2.0.0-dev3, which wraps signatures in a CESR 1.0 attachment group, and by
+  keripy 2.1.0.dev3, which wraps the same signatures in a CESR 2.0 one. A
+  package archived before the move to 2.1 carries the first, one built after it
+  carries the second, and a verifier has to read both. Minted by
+  `mint-framings.py`, run once with each version.
+
 `mint.py` produces `approved.json` and `approvals-rejected.json` from a fixed
 salt, so a rerun reproduces the same bytes. `mint-keri-2.0.py` does the same for
 `keri-2.0-kel.json`; it builds its events from `keri.core.eventing` directly
