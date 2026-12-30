@@ -849,10 +849,10 @@ describe("big-index signatures", () => {
     expect(decodeIndexedSignature(big).index).toBe(65);
   });
 
-  it("still refuses what is not an Ed25519 signature", () => {
+  it("still refuses a code it does not read, and a truncated signature", () => {
     expect(() =>
       decodeIndexedSignature(`2C${"AAAA"}${shortSig.slice(2)}`),
-    ).toThrow(/not an Ed25519 indexed signature: 2CAA/);
+    ).toThrow(/not an indexed signature this verifier reads: 2CAA/);
     expect(() =>
       decodeIndexedSignature(`2A${"AAAA"}${shortSig.slice(2, 40)}`),
     ).toThrow(/92-character/);
@@ -1292,6 +1292,18 @@ describe("an unreadable signature is an answer, not an error", () => {
     const report = verifyPackage(pkg);
     expect(report.isValid).toBe(false);
     expect(report.trustReport.steps.kelDiscovery.status).toBe("failed");
+  });
+});
+
+describe("a signature group that ends before its signatures", () => {
+  it("names the event it leaves unsigned", () => {
+    const { kel, issuer_aid } = fixture("issued");
+    const at = (kel as string).lastIndexOf("-AAB") + 4;
+    const result = verifyKel((kel as string).slice(0, at), issuer_aid);
+
+    expect("failure" in result ? result.failure.reason : null).toMatch(
+      /^Event \d+ is not signed by the keys in force/,
+    );
   });
 });
 

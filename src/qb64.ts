@@ -67,9 +67,9 @@ export function bytesToBase64Url(bytes: Uint8Array): string {
 }
 
 /**
- * Raw bytes out of a qb64 primitive whose code is as long as its pad — every
- * primitive this verifier reads: 32-byte keys and digests under a one-character
- * code, 64-byte signatures under a two-character one.
+ * Raw bytes out of a qb64 primitive whose code is as long as its pad — 32-byte
+ * keys and digests under a one-character code, 49-byte keys and 64-byte
+ * signatures under a two-character one, 96-byte signatures with none to strip.
  */
 export function decodeQb64(text: string, rawLength: number): Uint8Array {
   const pad = padSize(rawLength);
@@ -129,89 +129,173 @@ export function keyDigest(keyQb64: string, commitment: string): string | null {
   return encodeDigestAs(code, hash(new TextEncoder().encode(keyQb64)));
 }
 
-/** Ed25519 public key (`D`, or `B` for a non-transferable one). */
-export function decodeVerkey(qb64: string): Uint8Array {
-  const code = qb64[0];
-  if (code !== "D" && code !== "B") {
-    throw new Error(`not an Ed25519 public key primitive: ${qb64.slice(0, 4)}`);
-  }
-  return decodeQb64(qb64, 32);
+/** The signing algorithms this verifier carries. */
+export type KeyAlgorithm = "Ed25519" | "ECDSA P-384";
+
+/** A public key, decoded. */
+export interface Verkey {
+  algorithm: KeyAlgorithm;
+  /** Whether an identifier made from this key may ever change keys. */
+  transferable: boolean;
+  /** 32 bytes for Ed25519; the 49-byte compressed point for P-384. */
+  raw: Uint8Array;
 }
 
+/** The public key codes, as keripy writes them. */
+const KEY_CODES: Record<
+  string,
+  { algorithm: KeyAlgorithm; transferable: boolean; rawLength: number }
+> = {
+  D: { algorithm: "Ed25519", transferable: true, rawLength: 32 },
+  B: { algorithm: "Ed25519", transferable: false, rawLength: 32 },
+  "0Q": { algorithm: "ECDSA P-384", transferable: true, rawLength: 49 },
+  "0P": { algorithm: "ECDSA P-384", transferable: false, rawLength: 49 },
+};
+
+/** The entry a primitive's leading code names, one or two characters long. */
+function byCode<T>(
+  table: Record<string, T>,
+  qb64: string,
+): { code: string; entry: T } | null {
+  for (const code of [qb64.slice(0, 1), qb64.slice(0, 2)]) {
+    const entry = table[code];
+    if (entry !== undefined) return { code, entry };
+  }
+  return null;
+}
+
+/** A public key, in any of the codes above. */
+export function decodeVerkey(qb64: string): Verkey {
+  const found = byCode(KEY_CODES, qb64);
+  if (!found) {
+    throw new Error(
+      `not a public key this verifier reads: ${qb64.slice(0, 4)}`,
+    );
+  }
+  const { algorithm, transferable, rawLength } = found.entry;
+  return { algorithm, transferable, raw: decodeQb64(qb64, rawLength) };
+}
+
+/** Bytes of a signature, by the algorithm that made it. */
+const SIGNATURE_BYTES: Record<KeyAlgorithm, number> = {
+  Ed25519: 64,
+  "ECDSA P-384": 96,
+};
+
 /**
- * How long an Ed25519 indexed signature is, read off its code.
+ * How each indexed signature code is laid out: `code || index || ondex ||
+ * signature`, the index and the prior index taking the characters given here.
  *
- * Two forms carry the same 64-byte signature. `A`/`B` are 88 characters: a
- * one-character code and a one-character index, good for indexes below 64.
- * `2A`/`2B` are 92: a two-character code, a two-character index and a
- * two-character prior-index. Signify writes the second form whenever the
- * index and the prior index differ — which is to say for any identifier
- * that has rotated, and every paired wallet rotates. A verifier that reads
- * only the first form fails every signature such an identifier makes.
+ * Every algorithm has a short form and a big one, written when the index and
+ * the prior index differ or outgrow the short form — which is to say for any
+ * identifier whose signer moved slot, and every paired wallet does. A verifier
+ * that reads only the short form fails every signature such an identifier
+ * makes. The widths are not the same from one algorithm to the next: `A` has
+ * no room for a prior index and means "the same slot", while `0C` spells it
+ * out.
+ *
+ * `reveals` is false for the current-only codes: they sign with a current key
+ * and stand in no slot of the prior next-key list.
  */
-export function indexedSignatureLength(qb64: string): 88 | 92 {
-  return qb64[0] === "2" ? 92 : 88;
+const SIGNATURE_CODES: Record<
+  string,
+  { algorithm: KeyAlgorithm; reveals: boolean; index: number; ondex: number }
+> = {
+  A: { algorithm: "Ed25519", reveals: true, index: 1, ondex: 0 },
+  B: { algorithm: "Ed25519", reveals: false, index: 1, ondex: 0 },
+  "2A": { algorithm: "Ed25519", reveals: true, index: 2, ondex: 2 },
+  "2B": { algorithm: "Ed25519", reveals: false, index: 2, ondex: 2 },
+  "0C": { algorithm: "ECDSA P-384", reveals: true, index: 1, ondex: 1 },
+  "0D": { algorithm: "ECDSA P-384", reveals: false, index: 1, ondex: 1 },
+  "3C": { algorithm: "ECDSA P-384", reveals: true, index: 3, ondex: 3 },
+  "3D": { algorithm: "ECDSA P-384", reveals: false, index: 3, ondex: 3 },
+};
+
+/** An indexed signature's layout, read off its code. */
+function signatureLayout(qb64: string) {
+  const found = byCode(SIGNATURE_CODES, qb64);
+  if (!found) {
+    // No known code means no known length, so nothing after it can be framed
+    // either: the log is unreadable, not merely one signature short.
+    throw new Error(
+      `not an indexed signature this verifier reads: ${qb64.slice(0, 4)}`,
+    );
+  }
+  const { code, entry } = found;
+  const rawLength = SIGNATURE_BYTES[entry.algorithm];
+  const pad = padSize(rawLength);
+  const indexEnd = code.length + entry.index;
+  const head = indexEnd + entry.ondex;
+  return {
+    ...entry,
+    code,
+    rawLength,
+    pad,
+    indexEnd,
+    head,
+    // The last `pad` characters of the head stand where the pad encoded to.
+    length: head - pad + ((pad + rawLength) / 3) * 4,
+  };
+}
+
+/** How many characters an indexed signature takes, read off its code. */
+export function indexedSignatureLength(qb64: string): number {
+  return signatureLayout(qb64).length;
 }
 
 /** An indexed signature, decoded. */
 export interface IndexedSignature {
+  /** What made it, by its own code. A key of another algorithm never matches. */
+  algorithm: KeyAlgorithm;
   /** Which key in the event's own signing list made it. */
   index: number;
   /**
    * Which slot of the PREVIOUS establishment event's next-key commitments the
-   * signing key reveals. Undefined for a current-only signature (`B`, `2B`),
-   * which by its code reveals none.
+   * signing key reveals. Undefined for a current-only signature, which by its
+   * code reveals none.
    */
   ondex?: number;
   signature: Uint8Array;
 }
 
 /**
- * Ed25519 indexed signature, in either the short or the big-index form.
+ * An indexed signature, in any of the codes above.
  *
- * The code also says whether the signing key stands in the prior next-key
- * list: `A` at the same slot as its index, `2A` at the slot its second index
- * names, `B` and `2B` in neither — they sign as current keys only.
+ * A rotation is only authorised by keys that reveal a commitment, so the prior
+ * index is kept, not skipped.
  */
 export function decodeIndexedSignature(qb64: string): IndexedSignature {
-  if (qb64[0] === "A" || qb64[0] === "B") {
-    const index = B64_INDEX.get(qb64[1] as string);
-    if (index === undefined) {
-      throw new Error(`unreadable signature index: ${String(qb64[1])}`);
-    }
-    return {
-      index,
-      ondex: qb64[0] === "A" ? index : undefined,
-      signature: decodeQb64(qb64, 64),
-    };
-  }
-  const code = qb64.slice(0, 2);
-  if (code !== "2A" && code !== "2B") {
-    throw new Error(`not an Ed25519 indexed signature: ${qb64.slice(0, 4)}`);
-  }
-  if (qb64.length !== 92) {
+  const layout = signatureLayout(qb64);
+  if (qb64.length !== layout.length) {
     throw new Error(
-      `expected a 92-character big-index signature, got ${qb64.length}`,
+      `expected a ${layout.length}-character signature, got ${qb64.length}`,
     );
   }
-  // The index is the first two soft characters; the two after it are the
-  // prior-next index: the slot in the previous establishment event's next-key
-  // commitments that this signing key reveals. A rotation is only authorised
-  // by keys that reveal a commitment, so it is kept, not skipped.
-  const index = base64Int(qb64.slice(2, 4));
+
+  const indexText = qb64.slice(layout.code.length, layout.indexEnd);
+  const index = base64Int(indexText);
   if (Number.isNaN(index)) {
-    throw new Error(`unreadable signature index: ${qb64.slice(2, 4)}`);
+    throw new Error(`unreadable signature index: ${indexText}`);
   }
-  const ondex = base64Int(qb64.slice(4, 6));
-  if (Number.isNaN(ondex)) {
-    throw new Error(`unreadable signature prior index: ${qb64.slice(4, 6)}`);
+  const ondexText = qb64.slice(layout.indexEnd, layout.head);
+  const written = base64Int(ondexText);
+  if (Number.isNaN(written)) {
+    throw new Error(`unreadable signature prior index: ${ondexText}`);
   }
-  // Six characters of code and soft part stand where the short form has two,
-  // so the extra quadlet is dropped and the rest decodes exactly as before.
+  if (!layout.reveals && written !== 0) {
+    throw new Error(
+      `a current-only signature names a prior index: ${qb64.slice(0, layout.head)}`,
+    );
+  }
+
   return {
+    algorithm: layout.algorithm,
     index,
-    ondex: code === "2A" ? ondex : undefined,
-    signature: decodeQb64(`AA${qb64.slice(6)}`, 64),
+    ondex: !layout.reveals ? undefined : layout.ondex === 0 ? index : written,
+    signature: decodeQb64(
+      "A".repeat(layout.pad) + qb64.slice(layout.head),
+      layout.rawLength,
+    ),
   };
 }
 
