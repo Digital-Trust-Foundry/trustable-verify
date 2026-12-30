@@ -132,8 +132,9 @@ function readControllerSignatures(attachment: string): IndexedSignature[] {
 
     if (code === "-A" || code === "--A") {
       for (let i = 0; i < count; i += 1) {
-        // 88 or 92 characters, decided by the code in front: a rotated
-        // identifier signs in the longer big-index form.
+        if (cursor >= attachment.length) return found;
+        // The code in front decides the length: it differs by algorithm, and a
+        // signer that moved slot writes the longer big-index form.
         const length = indexedSignatureLength(
           attachment.slice(cursor, cursor + 2),
         );

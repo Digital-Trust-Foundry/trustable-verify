@@ -1,6 +1,12 @@
 import { ed25519 } from "@noble/curves/ed25519";
+import { p384 } from "@noble/curves/nist";
 import { parseCesrStream, type ParsedEvent } from "./cesr.js";
-import { decodeVerkey, keyDigest, type IndexedSignature } from "./qb64.js";
+import {
+  decodeVerkey,
+  keyDigest,
+  type IndexedSignature,
+  type KeyAlgorithm,
+} from "./qb64.js";
 import { recomputeEventSaid } from "./said.js";
 
 /**
@@ -73,6 +79,29 @@ function meets(count: number, required: number): boolean {
 }
 
 /**
+ * One signature check per algorithm, each the way keripy signs.
+ *
+ * P-384 signs the SHA-384 of the event and writes `r || s`. Every option is
+ * stated rather than left to the curve library, so a change of its defaults
+ * cannot change an answer here. High-S signatures are accepted because KERI does not normalise
+ * them, so about half of all genuine ones have it; refusing them would refuse
+ * real histories, and a second spelling of a signature gains nobody anything
+ * where signers are counted by key.
+ */
+const VERIFY: Record<
+  KeyAlgorithm,
+  (signature: Uint8Array, message: Uint8Array, key: Uint8Array) => boolean
+> = {
+  Ed25519: (signature, message, key) => ed25519.verify(signature, message, key),
+  "ECDSA P-384": (signature, message, key) =>
+    p384.verify(signature, message, key, {
+      prehash: true,
+      lowS: false,
+      format: "compact",
+    }),
+};
+
+/**
  * Every signature that verifies against the key its index names. The same key
  * may sign twice (a current-only copy beside a dual one), so callers count
  * distinct keys and slots, never signatures.
@@ -86,7 +115,9 @@ function verifiedSignatures(
     const key = keys[signature.index];
     if (key === undefined) return false;
     try {
-      return ed25519.verify(signature.signature, message, decodeVerkey(key));
+      const verkey = decodeVerkey(key);
+      if (verkey.algorithm !== signature.algorithm) return false;
+      return VERIFY[verkey.algorithm](signature.signature, message, verkey.raw);
     } catch {
       return false;
     }
@@ -95,12 +126,13 @@ function verifiedSignatures(
 
 /**
  * The public key a qb64 key names, as its decoded bytes: `D` and `B` carry the
- * same 32 bytes, and two spellings that differ only in pad bits decode alike,
- * while a signature verifies under every one of them — so they count as one.
+ * same 32 bytes, `0Q` and `0P` the same 49, and two spellings that differ only
+ * in pad bits decode alike, while a signature verifies under every one of them
+ * — so they count as one.
  */
 function keyIdentity(qb64: string): string {
   try {
-    return Array.from(decodeVerkey(qb64), (byte) =>
+    return Array.from(decodeVerkey(qb64).raw, (byte) =>
       byte.toString(16).padStart(2, "0"),
     ).join("");
   } catch {
@@ -159,11 +191,16 @@ function derivesIdentifier(
   // Self-addressing: the identifier is this event's SAID, which the walk has
   // already recomputed over the event with both fields blanked.
   if (prefix === said) return true;
-  // Basic: the identifier is the one key it was made from, transferable (`D`)
-  // or not (`B`, which commits to no next key).
+  // Basic: the identifier is the one key it was made from, transferable or
+  // not — and one that is not commits to no next key.
   if (keys.length !== 1 || keys[0] !== prefix) return false;
-  if (prefix[0] === "D") return true;
-  return prefix[0] === "B" && asStringArray(sad["n"]).length === 0;
+  try {
+    return (
+      decodeVerkey(prefix).transferable || asStringArray(sad["n"]).length === 0
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -49,6 +49,18 @@ compatibility break for anyone who archived a package.
   carries the second, and a verifier has to read both. Minted by
   `mint-framings.py`, run once with each version.
 
+- `p384.json` — key event logs signed with ECDSA P-384: an identifier that moves
+  from Ed25519 and keeps its name, one that starts on P-384, sets that hold both
+  algorithms, every form of the signature, and eight that must be refused. Each
+  is stored with the verdict of keripy's own `Kevery`. Two of them differ only in
+  the half of the range their last signature's S falls in: KERI accepts both.
+- `p384-issuer.json` — two packages from one issuer, one issued before it moved
+  to P-384 and one after. Both carry the log as it stood after the move.
+
+`mint-p384.py` produces both. It needs keripy 2.1.0.dev3, the first version that
+signs with P-384. The events are the same on every run and the P-384 signatures
+are not, because each one is made with a random nonce.
+
 `mint.py` produces `approved.json` and `approvals-rejected.json` from a fixed
 salt, so a rerun reproduces the same bytes. `mint-keri-2.0.py` does the same for
 `keri-2.0-kel.json`; it builds its events from `keri.core.eventing` directly

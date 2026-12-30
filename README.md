@@ -73,6 +73,18 @@ was authorised, so two rules from KERI are enforced on the way:
 A log that breaks either rule is reported as not verified, with a reason that
 names the event.
 
+**Algorithms.** Keys and signatures are read in Ed25519 and in ECDSA P-384, and
+one log may use both: an identifier can move from one to the other in a rotation
+and keep its name.
+
+| | Public key | Signature in a key event log |
+| -- | -- | -- |
+| Ed25519 | `D`, `B` | `A`, `B`, `2A`, `2B` |
+| ECDSA P-384 with SHA-384 | `0Q`, `0P` | `0C`, `0D`, `3C`, `3D` |
+
+The P-384 codes are the ones keripy 2.1.0.dev3 writes. A signature counts only
+under a key of its own algorithm. A log signed in any other code is refused.
+
 Registry events carry no signatures of their own. Break step 3 and anyone could
 mint an issuance for a credential they do not control — which is exactly what
 `fixtures/unanchored-issuance.json` is, and the suite proves it is rejected.
@@ -160,6 +172,10 @@ paired device, a recovery, a two-of-two commitment, and nine that must be
 refused. Each one was also replayed through keripy's own
 `Kevery`, and its verdict is stored beside it; the suite requires the same
 answer.
+
+`fixtures/p384.json` (from `mint-p384.py`) does the same for logs signed with
+P-384, and `fixtures/p384-issuer.json` holds two packages from one issuer, issued
+before and after it moved from Ed25519 to P-384.
 
 ## Compatibility
 

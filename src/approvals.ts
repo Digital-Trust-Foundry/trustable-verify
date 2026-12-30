@@ -82,7 +82,7 @@ export function readApprovals(
   if (!Array.isArray(approvals)) return { proven, rejected };
 
   // One signer can appear more than once across rounds, and walking a KEL means
-  // an ed25519 check per event. Verified once per distinct log.
+  // a signature check per event. Verified once per distinct log.
   const walked = new Map<string, ReturnType<typeof verifyKel>>();
 
   for (const entry of approvals as PackagedApproval[]) {
